@@ -1,0 +1,143 @@
+name: Build U60 Pro OpenWrt
+
+on:
+  # 手动触发：Actions 页面点击 "Run workflow"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "openwrt-Mu5250 源码分支 / 标签 / 提交 SHA"
+        required: false
+        default: "main"
+        type: string
+      openwrt_tag:
+        description: "OpenWrt 基础版本标签（对应脚本 OPENWRT_TAG）"
+        required: false
+        default: "v25.12.6"
+        type: string
+      release_tag:
+        description: "可选：构建完成后发布为 GitHub Release 的标签（留空则仅上传 Artifact）"
+        required: false
+        default: ""
+        type: string
+  # 推送 v 开头的标签时自动构建并发布 Release
+  push:
+    tags:
+      - "v*"
+
+# 发布 Release 需要写权限
+permissions:
+  contents: write
+
+# 同一时间只跑一个构建，避免并发占满磁盘/额度；不自动取消正在进行的构建
+concurrency:
+  group: u60pro-openwrt-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build openwrt-Mu5250
+    # 仓库需要完整源码编译（OpenWrt 工具链 + 318 个软件包），使用 Ubuntu 24.04
+    runs-on: ubuntu-24.04
+    # GitHub 托管 runner 单任务硬上限 6 小时，留出 10 分钟余量
+    timeout-minutes: 350
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      TZ: Asia/Shanghai
+      OPENWRT_TAG: ${{ inputs.openwrt_tag || 'v25.12.6' }}
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v2.0.0
+        with:
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          preinstalled-runtimes: true
+
+      - name: Check disk space
+        run: |
+          df -h /
+          echo "CPU: $(nproc)  RAM: $(free -h | awk '/^Mem:/{print $2}')"
+          avail_kb=$(df --output=avail / | tail -n 1)
+          if [ "$avail_kb" -lt 31457280 ]; then
+            echo "::warning::当前可用磁盘不足 30 GiB，OpenWrt 完整编译可能需要约 35 GiB，存在空间不足的风险"
+          fi
+
+      - name: Checkout upstream source
+        uses: actions/checkout@v7
+        with:
+          repository: Jack-bin183/openwrt-Mu5250
+          ref: ${{ inputs.upstream_ref || 'main' }}
+          path: upstream
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev \
+            python3 python3-setuptools python3-pyelftools python3-dev \
+            rsync swig unzip zlib1g-dev file wget curl xz-utils \
+            pkg-config libelf-dev zstd bzip2 patch time ca-certificates
+
+      - name: Cache OpenWrt download archives
+        uses: actions/cache@v6
+        with:
+          path: |
+            upstream/build/work/openwrt/dl
+            upstream/build/cache/dl
+          key: openwrt-dl-${{ inputs.openwrt_tag || 'v25.12.6' }}-${{ github.run_id }}
+          restore-keys: |
+            openwrt-dl-${{ inputs.openwrt_tag || 'v25.12.6' }}-
+
+      - name: Build firmware from source
+        working-directory: upstream
+        run: |
+          bash ./scripts/build-from-source.sh
+
+      - name: Verify artifacts
+        working-directory: upstream/dist
+        run: |
+          ls -lh
+          sha256sum -c ./*.sha256
+          {
+            echo "### 构建产物"
+            echo ""
+            echo '```'
+            ls -lh
+            echo '```'
+            echo "**SHA256**"
+            echo '```'
+            cat ./*.sha256
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: u60pro-openwrt-build-${{ github.run_number }}
+          path: upstream/dist/*
+          if-no-files-found: error
+          retention-days: 60
+          # dist/ 内已是 tar.gz 压缩包，避免二次压缩耗时
+          compression-level: 0
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          echo "Publishing release: $TAG_NAME"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/* --clobber
+          else
+            gh release create "$TAG_NAME" dist/* \
+              --title "U60 Pro OpenWrt ($TAG_NAME)" \
+              --generate-notes
+          fi

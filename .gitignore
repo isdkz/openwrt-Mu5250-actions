@@ -1,0 +1,7 @@
+# 上游源码在构建时由 actions/checkout 拉取到 upstream/，不提交到本仓库
+/upstream/
+/build/
+/dist/
+*.log
+.DS_Store
+Thumbs.db
