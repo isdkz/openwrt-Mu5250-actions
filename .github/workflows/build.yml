@@ -72,6 +72,20 @@ jobs:
           path: upstream
           fetch-depth: 1
 
+      - name: Validate OpenWrt tag
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags https://github.com/openwrt/openwrt.git "refs/tags/${OPENWRT_TAG}" >/dev/null 2>&1; then
+            echo "OpenWrt tag OK: ${OPENWRT_TAG}"
+          else
+            echo "::error::OpenWrt 标签 '${OPENWRT_TAG}' 在 openwrt/openwrt 中不存在，请检查 openwrt_tag 输入（默认应为 v25.12.6）。"
+            echo "openwrt/openwrt 可用的 v25.12.x 标签："
+            git ls-remote --tags https://github.com/openwrt/openwrt.git 'refs/tags/v25.12*' \
+              | sed -n 's#.*refs/tags/##p' | grep -v '\^{}' | sort -V | tr '\n' ' ' || true
+            echo
+            exit 1
+          fi
+
       - name: Install build dependencies
         run: |
           sudo apt-get update -y
