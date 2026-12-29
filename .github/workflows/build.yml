@@ -1,7 +1,7 @@
 name: Build U60 Pro OpenWrt
 
 on:
-  # 手动触发：Actions 页面点击 "Run workflow"
+  # 手动触发：Actions 页面点击 "Run workflow"（无论上游是否有新提交都会编译）
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -23,19 +23,73 @@ on:
   push:
     tags:
       - "v*"
+  # 每天北京时间 03:17（UTC 19:17）检查上游 main 是否有新提交，只有新提交才编译
+  schedule:
+    - cron: "17 19 * * *"
 
-# 发布 Release 需要写权限
+# 发布 Release（需要创建 tag）以及读取仓库引用
 permissions:
   contents: write
 
-# 同一时间只跑一个构建，避免并发占满磁盘/额度；不自动取消正在进行的构建
+# 同一分支同一时间只跑一个构建，避免并发占满磁盘/额度；不自动取消正在进行的构建
 concurrency:
   group: u60pro-openwrt-build-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  # 仅定时触发时运行：比较上游 main 最新提交与已构建记录（tag），决定是否编译
+  check:
+    name: Check upstream for new commits
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      should_build: ${{ steps.compare.outputs.should_build }}
+      upstream_sha: ${{ steps.upstream.outputs.sha }}
+      upstream_short: ${{ steps.upstream.outputs.short }}
+    steps:
+      - name: Get upstream main HEAD
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="$(gh api "repos/Jack-bin183/openwrt-Mu5250/commits/main" --jq .sha)"
+          echo "Upstream main HEAD: $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=${sha:0:9}" >> "$GITHUB_OUTPUT"
+
+      - name: Compare with last successful build
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          UPSTREAM_SHORT: ${{ steps.upstream.outputs.short }}
+        run: |
+          set -euo pipefail
+          tag="u60-${UPSTREAM_SHORT}"
+          {
+            echo "### 定时检查上游更新"
+            echo ""
+            echo "- 上游 main HEAD: \`${UPSTREAM_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+            echo "已存在构建记录 tag \`${tag}\`，跳过编译。"
+            echo "已存在构建记录 tag \`${tag}\`，跳过编译。" >> "$GITHUB_STEP_SUMMARY"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "未找到构建记录 tag \`${tag}\`，将编译新提交并发布 Release。"
+            echo "未找到构建记录 tag \`${tag}\`，将编译新提交并发布 Release。" >> "$GITHUB_STEP_SUMMARY"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build openwrt-Mu5250
+    needs: check
+    # 定时触发时只有确实有新提交才编译；手动触发 / 标签推送保持原来的无条件编译
+    if: |
+      always() &&
+      (github.event_name != 'schedule' || needs.check.outputs.should_build == 'true')
     # 仓库需要完整源码编译（OpenWrt 工具链 + 318 个软件包），使用 Ubuntu 24.04
     runs-on: ubuntu-24.04
     # GitHub 托管 runner 单任务硬上限 6 小时，留出 10 分钟余量
@@ -68,9 +122,22 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: Jack-bin183/openwrt-Mu5250
-          ref: ${{ inputs.upstream_ref || 'main' }}
+          # 定时触发时固定编译 check 阶段解析出的那个提交，避免与最新 main 不一致
+          ref: ${{ github.event_name == 'schedule' && needs.check.outputs.upstream_sha || inputs.upstream_ref || 'main' }}
           path: upstream
           fetch-depth: 1
+
+      - name: Record upstream commit
+        id: upstream_info
+        run: |
+          set -euo pipefail
+          sha="$(git -C upstream rev-parse HEAD)"
+          short="${sha:0:9}"
+          subject="$(git -C upstream log -1 --pretty=%s)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          echo "subject=$subject" >> "$GITHUB_OUTPUT"
+          echo "Building upstream commit: $sha ($subject)"
 
       - name: Install build dependencies
         run: |
@@ -99,11 +166,17 @@ jobs:
 
       - name: Verify artifacts
         working-directory: upstream/dist
+        env:
+          UPSTREAM_SHA: ${{ steps.upstream_info.outputs.sha }}
+          UPSTREAM_SUBJECT: ${{ steps.upstream_info.outputs.subject }}
         run: |
           ls -lh
           sha256sum -c ./*.sha256
           {
             echo "### 构建产物"
+            echo ""
+            echo "- 上游提交: \`${UPSTREAM_SHA}\`"
+            echo "- 提交说明: ${UPSTREAM_SUBJECT}"
             echo ""
             echo '```'
             ls -lh
@@ -124,20 +197,52 @@ jobs:
           # dist/ 内已是 tar.gz 压缩包，避免二次压缩耗时
           compression-level: 0
 
+      - name: Resolve release tag
+        id: release_meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          BUILT_SHORT: ${{ steps.upstream_info.outputs.short }}
+        run: |
+          set -euo pipefail
+          tag=""
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            # 定时构建：tag 名 u60-<上游提交短哈希>，同时作为"已构建"的记录
+            tag="u60-${BUILT_SHORT}"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+          elif [ -n "$INPUT_RELEASE_TAG" ]; then
+            tag="$INPUT_RELEASE_TAG"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${tag:-<none>}"
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        if: steps.release_meta.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          TAG_NAME: ${{ steps.release_meta.outputs.tag }}
+          UPSTREAM_SHA: ${{ steps.upstream_info.outputs.sha }}
+          UPSTREAM_SUBJECT: ${{ steps.upstream_info.outputs.subject }}
         working-directory: upstream
         run: |
           set -euo pipefail
-          echo "Publishing release: $TAG_NAME"
+          echo "Publishing release: $TAG_NAME (upstream $UPSTREAM_SHA)"
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" dist/* --clobber
           else
+            NOTES_FILE="$(mktemp)"
+            {
+              echo "上游 openwrt-Mu5250 构建产物。"
+              echo
+              echo "- 上游提交: https://github.com/Jack-bin183/openwrt-Mu5250/commit/${UPSTREAM_SHA}"
+              echo "- 提交说明: ${UPSTREAM_SUBJECT}"
+              echo "- OpenWrt 基础版本: ${OPENWRT_TAG}"
+            } > "$NOTES_FILE"
             gh release create "$TAG_NAME" dist/* \
-              --title "U60 Pro OpenWrt ($TAG_NAME)" \
-              --generate-notes
+              --title "U60 Pro OpenWrt (${TAG_NAME})" \
+              --notes-file "$NOTES_FILE"
           fi

@@ -49,16 +49,34 @@ git push origin v1.0.0
 
 推送 `v*` 标签后会自动构建，并在成功后创建同名 Release 并上传上述三个文件。若 Release 已存在，则覆盖上传附件。
 
+### 4. 每天定时检查上游更新（有新提交才编译）
+
+工作流内置了定时任务，**每天北京时间 03:17**（UTC 19:17，cron `17 19 * * *`）自动执行：
+
+1. `check` 任务查询上游 `Jack-bin183/openwrt-Mu5250` 的 `main` 最新提交 SHA；
+2. 检查本仓库是否已存在名为 `u60-<提交短哈希>`（取 SHA 前 9 位，如 `u60-b0999db8d`）的标签/Release；
+3. 已存在 → 判定为"已构建过"，几秒内结束，不编译；
+4. 不存在 → 编译该提交，成功后自动创建 `u60-<短哈希>` 的 Release（附带三个产物，Release 正文写明上游提交链接），该标签即作为"已构建"记录；若编译失败则不创建标签，次日自动重试。
+
+说明：
+
+- 定时任务只跑在默认分支 `main` 上；手动 `Run workflow` 和推送 `v*` 标签仍保持无条件构建，不受"已构建"记录限制。
+- 定时触发的 `release_tag` 入参为空，Release 标签固定为 `u60-<短哈希>`；手动触发填 `release_tag`、或推送 `v*` 标签的规则不变。
+- Release 中的产物永久保留（Artifact 只保留 60 天），所以每天的新提交构建结果都会留档在 Releases 页面。
+
 ## 工作流说明
 
-1. **释放磁盘**：使用 `jlumbroso/free-disk-space@v2` 清理 runner 上预装的 Android / .NET / GHC、Go / Node / Ruby 运行时缓存、大型软件包与 Docker 镜像，腾出约 30 GB 空间（上游文档建议预留 35 GB）。
-2. **安装依赖**：安装与上游 README 一致的 Ubuntu 编译依赖（`build-essential`、`clang`、`flex`、`bison`、`gcc-multilib`、`libncurses-dev`、`libssl-dev`、`python3-pyelftools`、`swig` 等）。
-3. **缓存下载**：缓存 OpenWrt `dl/` 与 FreeType / lpac 等源码包，重复构建时跳过大部分下载。
-4. **全量编译**：执行上游 `scripts/build-from-source.sh`：编译 OpenWrt toolchain 与 rootfs → 交叉编译 FreeType 2.13.3 → 编译全部自定义 C 守护进程与小屏 UI → 打包 `dist/`。
-5. **校验与上传**：执行 `sha256sum -c` 校验安装包，上传 Artifact，并在标签触发或指定 `release_tag` 时发布 Release。
+1. **定时检查（仅 schedule 触发）**：`check` 任务用 `gh api` 取上游 `main` 最新提交并比对 `u60-<短哈希>` 标签，决定是否继续编译；无新提交时整个工作流几秒结束。
+2. **释放磁盘**：使用 `jlumbroso/free-disk-space@v2` 清理 runner 上预装的 Android / .NET / GHC、Go / Node / Ruby 运行时缓存、大型软件包与 Docker 镜像，腾出约 30 GB 空间（上游文档建议预留 35 GB）。
+3. **安装依赖**：安装与上游 README 一致的 Ubuntu 编译依赖（`build-essential`、`clang`、`flex`、`bison`、`gcc-multilib`、`libncurses-dev`、`libssl-dev`、`python3-pyelftools`、`swig` 等）。
+4. **缓存下载**：缓存 OpenWrt `dl/` 与 FreeType / lpac 等源码包，重复构建时跳过大部分下载。
+5. **全量编译**：执行上游 `scripts/build-from-source.sh`：编译 OpenWrt toolchain 与 rootfs → 交叉编译 FreeType 2.13.3 → 编译全部自定义 C 守护进程与小屏 UI → 打包 `dist/`。
+6. **校验与上传**：执行 `sha256sum -c` 校验安装包，上传 Artifact，并在标签触发、指定 `release_tag`、或定时构建时发布 Release（定时构建的 Release 标签为 `u60-<上游短哈希>`）。
 
 ## 注意事项
 
+- **定时任务注意**：GitHub 的 `schedule` 使用 UTC 且可能有几分钟到几十分钟延迟；仓库 60 天无任何提交/交互时，定时工作流会被 GitHub 自动停用，需要在 Actions 页面点 **Enable workflow** 重新启用。定时构建失败时 GitHub 会按账号通知设置发邮件提醒。
+- **额度**：公开仓库的标准 runner 免费且不限时长；私有仓库免费额度为 2000 分钟/月，上游每天有新提交时每天约 1.5 小时的编译会超出免费额度，建议公开仓库或降低检查频率（如改为每周 `17 19 * * 0`）。
 - **耗时**：GitHub 免费托管 runner 为 4 核 / 16 GB 内存，首次全量编译（含 OpenWrt 工具链）通常需要 **约 1.5–3 小时**，工作流超时设为 350 分钟（低于 6 小时硬上限）。若上游配置或缓存导致超时，可在组织/账号支持的前提下改用更大规格的 runner，并修改 `runs-on`。
 - **磁盘**：完整编译接近免费 runner 的磁盘余量上限。工作流在构建前会检查可用空间并给出警告；如遇到 `No space left on device`，可考虑删除 `Cache OpenWrt download archives` 步骤后重试，或使用更大规格的 runner。
 - **网络**：构建过程需要访问 GitHub、`git.openwrt.org`、`downloads.openwrt.org`、Savannah / SourceForge 等站点，偶发拉取失败时直接在 Actions 页面 **Re-run failed jobs** 即可（`dl/` 缓存会保留已下载的源码包）。
