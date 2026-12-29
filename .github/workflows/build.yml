@@ -149,6 +149,20 @@ jobs:
             rsync swig unzip zlib1g-dev file wget curl xz-utils \
             pkg-config libelf-dev zstd bzip2 patch time ca-certificates
 
+      - name: Pre-clone OpenWrt base source
+        run: |
+          set -euo pipefail
+          # 上游 build-from-source.sh 只在 build/work/openwrt/.git 不存在时才 git clone；
+          # 若先恢复 dl 缓存，会生成非空的 build/work/openwrt 目录导致 git clone 失败。
+          # 所以这里先按 OPENWRT_TAG 克隆好干净源码树，后面的 dl 缓存再解压进 dl/。
+          openwrt_dir="upstream/build/work/openwrt"
+          if [ -d "$openwrt_dir/.git" ]; then
+            echo "OpenWrt source tree already present at $openwrt_dir"
+            exit 0
+          fi
+          rm -rf "$openwrt_dir"
+          git clone --depth 1 -b "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git "$openwrt_dir"
+
       - name: Cache OpenWrt download archives
         uses: actions/cache@v6
         with:

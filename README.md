@@ -69,7 +69,7 @@ git push origin v1.0.0
 1. **定时检查（仅 schedule 触发）**：`check` 任务用 `gh api` 取上游 `main` 最新提交并比对 `u60-<短哈希>` 标签，决定是否继续编译；无新提交时整个工作流几秒结束。
 2. **释放磁盘**：使用 `jlumbroso/free-disk-space@v2` 清理 runner 上预装的 Android / .NET / GHC、Go / Node / Ruby 运行时缓存、大型软件包与 Docker 镜像，腾出约 30 GB 空间（上游文档建议预留 35 GB）。
 3. **安装依赖**：安装与上游 README 一致的 Ubuntu 编译依赖（`build-essential`、`clang`、`flex`、`bison`、`gcc-multilib`、`libncurses-dev`、`libssl-dev`、`python3-pyelftools`、`swig` 等）。
-4. **缓存下载**：缓存 OpenWrt `dl/` 与 FreeType / lpac 等源码包，重复构建时跳过大部分下载。
+4. **预克隆源码树并缓存下载**：先按 `OPENWRT_TAG` 浅克隆 OpenWrt 源码到 `build/work/openwrt`，再解压 `dl/` 与 FreeType / lpac 等缓存（顺序不能反：若缓存先解压出非空的 `build/work/openwrt` 目录，上游脚本的 `git clone` 会因目标目录非空而失败）。
 5. **全量编译**：执行上游 `scripts/build-from-source.sh`：编译 OpenWrt toolchain 与 rootfs → 交叉编译 FreeType 2.13.3 → 编译全部自定义 C 守护进程与小屏 UI → 打包 `dist/`。
 6. **校验与上传**：执行 `sha256sum -c` 校验安装包，上传 Artifact，并在标签触发、指定 `release_tag`、或定时构建时发布 Release（定时构建的 Release 标签为 `u60-<上游短哈希>`）。
 
