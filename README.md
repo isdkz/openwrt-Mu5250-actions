@@ -125,7 +125,15 @@ Mwrt 上游不包含专有无线固件，编译前必须提供从 U60 Pro 原厂
      lib/firmware/regulatory.db
    ```
 
-2. 把 `u60-fw.tar.gz` 下载到本地，在本仓库 **Releases → Draft a new release** 创建 tag 为 **`fw`** 的 Release（标题如 `U60 Pro factory firmware archive`），上传 `u60-fw.tar.gz` 并发布。之后每次构建默认从这个资产下载（归档内缺少 `regulatory.db` 时，内核脚本会自动从 kernel.org 下载，不影响构建）。
+   > 若设备当前正运行 OpenWrt（openwrt-Mu5250 用户态接管），不想切回原厂系统，可直接在 OpenWrt 的 SSH / WebSSH 里执行仓库自带脚本，把原厂只读 modem 分区里的固件文件打成同一个归档：
+   >
+   > ```sh
+   > wget -qO /tmp/u60-fw-pack.sh https://raw.githubusercontent.com/isdkz/openwrt-Mu5250-actions/main/scripts/extract-fw-on-openwrt.sh && sh /tmp/u60-fw-pack.sh
+   > ```
+   >
+   > 脚本会只读挂载 vfat 分区定位 `image/kiwi`，打包到 `/tmp/u60-fw.tar.gz` 并打印大小与 SHA256（不会修改任何分区）。
+
+2. 把 `u60-fw.tar.gz` 下载到本地（`scp root@192.168.0.1:/tmp/u60-fw.tar.gz .`），在本仓库 **Releases → Draft a new release** 创建 tag 为 **`fw`** 的 Release（标题如 `U60 Pro factory firmware archive`），上传 `u60-fw.tar.gz` 并发布。之后每次构建默认从这个资产下载（归档内缺少 `regulatory.db` 时，内核脚本会自动从 kernel.org 下载，不影响构建）。
 3. 也可不建 `fw` Release，手动触发时在 `fw_url` 填写任意可直接下载该归档的 URL。
 
 注意：该归档与构建出的安装包都含高通 WCN7850 专有固件/校准文件，放在公开 Release 即对所有人可见；本项目仅按你的决定如此托管，请自行评估合规与分发风险（也意味着别人可以下载你的 Release 直接刷机）。
