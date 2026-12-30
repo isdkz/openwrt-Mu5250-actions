@@ -1,6 +1,9 @@
 # openwrt-Mu5250-actions
 
-用于云端编译 **[Jack-bin183/openwrt-Mu5250](https://github.com/Jack-bin183/openwrt-Mu5250)**（中兴 U60 Pro / MU5250 的 OpenWrt 25.12.6 移植工程）的 GitHub Actions 工作流仓库。
+用于云端编译 U60 Pro（MU5250）两个上游项目的 GitHub Actions 工作流仓库：
+
+- **[Jack-bin183/openwrt-Mu5250](https://github.com/Jack-bin183/openwrt-Mu5250)**：OpenWrt 25.12.6 单用户态移植工程 → `.github/workflows/build.yml`
+- **[Jack-bin183/Mwrt-Mu5250](https://github.com/Jack-bin183/Mwrt-Mu5250)**：主线 Linux 7.3.9 + OpenWrt 25.12.7 独立固件工程 → `.github/workflows/build-mwrt.yml`
 
 仓库本身不存放源码，每次构建时通过 `actions/checkout` 拉取上游仓库，调用其自带的 `scripts/build-from-source.sh` 完成全量源码编译，并上传安装包与一键安装脚本。
 
@@ -8,7 +11,8 @@
 
 ```
 .
-├── .github/workflows/build.yml   # 唯一的构建工作流
+├── .github/workflows/build.yml       # openwrt-Mu5250 构建（OpenWrt 25.12.6）
+├── .github/workflows/build-mwrt.yml  # Mwrt-Mu5250 构建（主线 Linux 7.3.9 + OpenWrt 25.12.7）
 ├── README.md
 └── .gitignore
 ```
@@ -83,7 +87,60 @@ git push origin v1.0.0
 - **权限**：`permissions: contents: write` 仅用于发布 Release；Fork 仓库运行工作流时如遇 `Resource not accessible by integration`，请在仓库 **Settings → Actions → General → Workflow permissions** 中确认允许读写。
 - **合规**：本项目仅为上游开源工程的自动化编译封装，产物与上游一致，仅供学习研究使用，请遵守所在地法律法规；固件刷写与使用风险由使用者自行承担。
 
+## Mwrt-Mu5250（主线 Linux 7.3.9）构建
+
+工作流 `.github/workflows/build-mwrt.yml`，触发方式：
+
+- 手动：**Actions → Build U60 Pro Mwrt 7.3.9 → Run workflow**
+- 推送 `mwrt-v*` 标签：自动构建并发布同名 Release（注意**不要**用 `v*`，那是 openwrt 构建的触发前缀）
+- 定时：每天北京时间 03:47（UTC 19:47，cron `47 19 * * *`），检查上游 `main` 是否有新提交；以 `mwrt-<提交短哈希>` 标签判定是否已构建过，有新提交才编译并自动发布该标签的 Release
+
+手动触发参数：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `upstream_ref` | `main` | 上游 `Mwrt-Mu5250` 的分支 / 标签 / 提交 SHA |
+| `openwrt_tag` | `v25.12.7` | OpenWrt 基础源码标签（传给脚本的 `OPENWRT_TAG`） |
+| `release_tag` | 留空 | 填了则构建成功后发布为 GitHub Release；留空仅上传 Artifact |
+| `fw_url` | 留空 | 原厂固件归档下载地址；留空使用本仓库 `fw` Release 的 `u60-fw.tar.gz` 资产 |
+
+产物（Artifact 名 `u60pro-mwrt-build-<运行编号>`）：
+
+- `mwrt-u60pro-7.3.9-installer.tar.gz`：双槽刷机安装包（含自编译签名 `mwrt-7.3.9-boot.img`）
+- `mwrt-u60pro-7.3.9-installer.tar.gz.sha256`：SHA256 校验文件
+- `u60-install.sh`：原厂系统下刷入 / 切槽 / 卸载脚本
+
+### 一次性准备：原厂 WCN7850 固件归档
+
+Mwrt 上游不包含专有无线固件，编译前必须提供从 U60 Pro 原厂系统提取的 `amss20.bin`、`phy_ucode20.elf`、`bdwlan.elf`、`regdb.bin`。本仓库采用**公开 Release 资产**托管（方案 C）：
+
+1. 在原厂系统 WebSSH 中打包（或用 `scripts/extract-stock-firmware.sh root@192.168.0.1` 后自行打包）：
+
+   ```sh
+   tar -czf /tmp/u60-fw.tar.gz -C / \
+     firmware/image/kiwi/amss20.bin \
+     firmware/image/kiwi/phy_ucode20.elf \
+     firmware/image/kiwi/bdwlan.elf \
+     firmware/image/kiwi/regdb.bin \
+     lib/firmware/regulatory.db
+   ```
+
+2. 把 `u60-fw.tar.gz` 下载到本地，在本仓库 **Releases → Draft a new release** 创建 tag 为 **`fw`** 的 Release（标题如 `U60 Pro factory firmware archive`），上传 `u60-fw.tar.gz` 并发布。之后每次构建默认从这个资产下载（归档内缺少 `regulatory.db` 时，内核脚本会自动从 kernel.org 下载，不影响构建）。
+3. 也可不建 `fw` Release，手动触发时在 `fw_url` 填写任意可直接下载该归档的 URL。
+
+注意：该归档与构建出的安装包都含高通 WCN7850 专有固件/校准文件，放在公开 Release 即对所有人可见；本项目仅按你的决定如此托管，请自行评估合规与分发风险（也意味着别人可以下载你的 Release 直接刷机）。
+
+### 与 openwrt 构建的差异
+
+- OpenWrt 基础版本为 `v25.12.7`；额外需要 `clang / lld / llvm`（主线内核以 `LLVM=1` 编译）以及 **Go ≥ 1.24**（工作流用 `actions/setup-go@v7` 安装，打包 LuCI 测速后端 `better-speedtest` 所需；Ubuntu 24.04 自带 golang-go 仅 1.22，不够）
+- AVB_LE 签名私钥 `kernel-7.3.9/keys/vble-qti.key` 就在上游仓库中，无需额外配置签名密钥
+- 磁盘要求由 35 GB 提高到 **60 GB**（工作流清理 runner 后约 119 GB 可用，空间警告阈值相应改为 60 GiB）
+- 耗时明显更长：OpenWrt 部分约 1.5 小时 + 主线内核与自定义组件约 0.5–1 小时，全程约 **2–2.5 小时**（首次冷缓存可能接近 3 小时），超时仍为 350 分钟
+- 缓存键为 `mwrt-dl-<openwrt_tag>-*`，额外缓存 `build/cache/dl`（含 `linux-7.3.9.tar.xz` 等）
+- 上游提交非常频繁（一天可达多次），定时任务每天最多编译一次；如遇失败不会创建 `mwrt-<sha9>` 标签，次日自动重试
+- 产物含专有固件，按当前配置会随公开 Release/Artifact 对外可见
+
 ## 上游项目
 
-- 源码仓库：<https://github.com/Jack-bin183/openwrt-Mu5250>
-- 许可证：GPL-3.0-or-later
+- openwrt-Mu5250：<https://github.com/Jack-bin183/openwrt-Mu5250>（GPL-3.0-or-later）
+- Mwrt-Mu5250：<https://github.com/Jack-bin183/Mwrt-Mu5250>（GPL-3.0-or-later）

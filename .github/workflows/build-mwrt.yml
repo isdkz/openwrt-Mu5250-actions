@@ -1,0 +1,320 @@
+name: Build U60 Pro Mwrt 7.3.9
+
+on:
+  # 手动触发：Actions 页面点击 "Run workflow"（无论上游是否有新提交都会编译）
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Mwrt-Mu5250 源码分支 / 标签 / 提交 SHA"
+        required: false
+        default: "main"
+        type: string
+      openwrt_tag:
+        description: "OpenWrt 基础版本标签（对应脚本 OPENWRT_TAG）"
+        required: false
+        default: "v25.12.7"
+        type: string
+      release_tag:
+        description: "可选：构建完成后发布为 GitHub Release 的标签（留空则仅上传 Artifact）"
+        required: false
+        default: ""
+        type: string
+      fw_url:
+        description: "可选：原厂 WCN7850 固件归档 u60-fw.tar.gz 的下载地址（留空则使用本仓库 fw Release 资产）"
+        required: false
+        default: ""
+        type: string
+  # 推送 mwrt-v 开头的标签时自动构建并发布 Release（不要用 v*，那是 openwrt 构建的触发前缀）
+  push:
+    tags:
+      - "mwrt-v*"
+  # 每天北京时间 03:47（UTC 19:47）检查上游 main 是否有新提交，只有新提交才编译
+  # 与 openwrt 构建（17 19 * * *）错开 30 分钟
+  schedule:
+    - cron: "47 19 * * *"
+
+# 发布 Release（需要创建 tag）以及读取仓库引用
+permissions:
+  contents: write
+
+# 同一分支同一时间只跑一个 Mwrt 构建；不自动取消正在进行的构建
+concurrency:
+  group: u60pro-mwrt-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # 仅定时触发时运行：比较上游 main 最新提交与已构建记录（mwrt-<sha9> tag），决定是否编译
+  check:
+    name: Check Mwrt upstream for new commits
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      should_build: ${{ steps.compare.outputs.should_build }}
+      upstream_sha: ${{ steps.upstream.outputs.sha }}
+      upstream_short: ${{ steps.upstream.outputs.short }}
+    steps:
+      - name: Get upstream main HEAD
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="$(gh api "repos/Jack-bin183/Mwrt-Mu5250/commits/main" --jq .sha)"
+          echo "Upstream main HEAD: $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=${sha:0:9}" >> "$GITHUB_OUTPUT"
+
+      - name: Compare with last successful build
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          UPSTREAM_SHORT: ${{ steps.upstream.outputs.short }}
+        run: |
+          set -euo pipefail
+          tag="mwrt-${UPSTREAM_SHORT}"
+          {
+            echo "### 定时检查 Mwrt 上游更新"
+            echo ""
+            echo "- 上游 main HEAD: \`${UPSTREAM_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+            echo "已存在构建记录 tag \`${tag}\`，跳过编译。"
+            echo "已存在构建记录 tag \`${tag}\`，跳过编译。" >> "$GITHUB_STEP_SUMMARY"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "未找到构建记录 tag \`${tag}\`，将编译新提交并发布 Release。"
+            echo "未找到构建记录 tag \`${tag}\`，将编译新提交并发布 Release。" >> "$GITHUB_STEP_SUMMARY"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build Mwrt-Mu5250
+    needs: check
+    # 定时触发时只有确实有新提交才编译；手动触发 / 标签推送保持无条件编译
+    if: |
+      always() &&
+      (github.event_name != 'schedule' || needs.check.outputs.should_build == 'true')
+    # 完整源码编译（OpenWrt 工具链 + 主线 Linux 7.3.9 内核），使用 Ubuntu 24.04
+    runs-on: ubuntu-24.04
+    # GitHub 托管 runner 单任务硬上限 6 小时，留出 10 分钟余量
+    timeout-minutes: 350
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      TZ: Asia/Shanghai
+      OPENWRT_TAG: ${{ inputs.openwrt_tag || 'v25.12.7' }}
+      # 原厂 WCN7850 固件归档：默认取本仓库 fw Release 的 u60-fw.tar.gz 资产
+      FW_URL: ${{ inputs.fw_url || format('https://github.com/{0}/releases/download/fw/u60-fw.tar.gz', github.repository) }}
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v2.0.0
+        with:
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          preinstalled-runtimes: true
+
+      - name: Check disk space
+        run: |
+          df -h /
+          echo "CPU: $(nproc)  RAM: $(free -h | awk '/^Mem:/{print $2}')"
+          avail_kb=$(df --output=avail / | tail -n 1)
+          # Mwrt 上游文档要求至少 60 GB（工具链 + OpenWrt rootfs + 主线内核源码与编译产物）
+          if [ "$avail_kb" -lt 62914560 ]; then
+            echo "::warning::当前可用磁盘不足 60 GiB，Mwrt 完整编译（含主线内核）可能需要约 60 GiB，存在空间不足的风险"
+          fi
+
+      - name: Checkout upstream source
+        uses: actions/checkout@v7
+        with:
+          repository: Jack-bin183/Mwrt-Mu5250
+          # 定时触发时固定编译 check 阶段解析出的那个提交，避免与最新 main 不一致
+          ref: ${{ github.event_name == 'schedule' && needs.check.outputs.upstream_sha || inputs.upstream_ref || 'main' }}
+          path: upstream
+          fetch-depth: 1
+
+      - name: Record upstream commit
+        id: upstream_info
+        run: |
+          set -euo pipefail
+          sha="$(git -C upstream rev-parse HEAD)"
+          short="${sha:0:9}"
+          subject="$(git -C upstream log -1 --pretty=%s)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          echo "subject=$subject" >> "$GITHUB_OUTPUT"
+          echo "Building Mwrt upstream commit: $sha ($subject)"
+
+      - name: Fetch factory Wi-Fi firmware archive
+        run: |
+          set -euo pipefail
+          # 固件来自用户自己的 U60 Pro 原厂系统，不放在 git 源码里，而是作为本仓库
+          # tag 为 fw 的公开 Release 资产 u60-fw.tar.gz 保存。
+          mkdir -p "$RUNNER_TEMP/fw"
+          archive="$RUNNER_TEMP/fw/u60-fw.tar.gz"
+          echo "Downloading firmware archive: $FW_URL"
+          if ! curl -fSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 300 \
+              -o "$archive" "$FW_URL"; then
+            echo "::error::无法下载固件归档 (${FW_URL})。请先创建 tag 为 fw 的 Release 并上传 u60-fw.tar.gz（见 README），或在手动触发时填写 fw_url。"
+            exit 1
+          fi
+          tar -tzf "$archive" >/dev/null
+          ls -lh "$archive"
+
+      - name: Extract factory firmware into upstream tree
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          bash ./scripts/extract-stock-firmware.sh --from-archive "$RUNNER_TEMP/fw/u60-fw.tar.gz"
+          rm -rf "$RUNNER_TEMP/fw"
+          ls -lh kernel-7.3.9/fw_raw kernel-7.3.9/fw/ath12k/WCN7850/hw2.0
+          for f in \
+            kernel-7.3.9/fw/ath12k/WCN7850/hw2.0/amss.bin \
+            kernel-7.3.9/fw/ath12k/WCN7850/hw2.0/m3.bin \
+            kernel-7.3.9/fw/ath12k/WCN7850/hw2.0/board-2.bin \
+            kernel-7.3.9/fw_raw/bdwlan.elf \
+            kernel-7.3.9/fw_raw/regdb.bin; do
+            if [ ! -s "$f" ]; then
+              echo "::error::固件解包后缺少必需文件: $f"
+              exit 1
+            fi
+          done
+          echo "Factory WCN7850 firmware ready."
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld llvm flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev openssl \
+            python3 python3-setuptools python3-pyelftools python3-dev \
+            rsync swig unzip zlib1g-dev file wget curl xz-utils \
+            pkg-config libelf-dev zstd bzip2 patch time ca-certificates
+
+      - name: Setup Go for better-speedtest
+        # better-speedtest 的 go.mod 要求 Go >= 1.24；Ubuntu 24.04 自带 golang-go 只有 1.22，
+        # 且 free-disk-space 的 preinstalled-runtimes 会删除 runner 预装 Go，所以这里单独安装
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Pre-clone OpenWrt base source
+        run: |
+          set -euo pipefail
+          # 上游 build-from-source.sh 只在 build/work/openwrt/.git 不存在时才 git clone；
+          # 若先恢复 dl 缓存，会生成非空的 build/work/openwrt 目录导致 git clone 失败。
+          # 所以这里先按 OPENWRT_TAG 克隆好干净源码树，后面的 dl 缓存再解压进 dl/。
+          openwrt_dir="upstream/build/work/openwrt"
+          if [ -d "$openwrt_dir/.git" ]; then
+            echo "OpenWrt source tree already present at $openwrt_dir"
+            exit 0
+          fi
+          rm -rf "$openwrt_dir"
+          git clone --depth 1 -b "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git "$openwrt_dir"
+
+      - name: Cache OpenWrt & kernel download archives
+        uses: actions/cache@v6
+        with:
+          path: |
+            upstream/build/work/openwrt/dl
+            upstream/build/cache/dl
+          key: mwrt-dl-${{ inputs.openwrt_tag || 'v25.12.7' }}-${{ github.run_id }}
+          restore-keys: |
+            mwrt-dl-${{ inputs.openwrt_tag || 'v25.12.7' }}-
+
+      - name: Build Mwrt firmware from source
+        working-directory: upstream
+        run: |
+          bash ./scripts/build-from-source.sh
+
+      - name: Verify artifacts
+        working-directory: upstream/release
+        env:
+          UPSTREAM_SHA: ${{ steps.upstream_info.outputs.sha }}
+          UPSTREAM_SUBJECT: ${{ steps.upstream_info.outputs.subject }}
+        run: |
+          ls -lh
+          sha256sum -c ./*.sha256
+          test -x u60-install.sh
+          {
+            echo "### 构建产物（Mwrt 7.3.9）"
+            echo ""
+            echo "- 上游提交: \`${UPSTREAM_SHA}\`"
+            echo "- 提交说明: ${UPSTREAM_SUBJECT}"
+            echo "- OpenWrt 基础版本: ${OPENWRT_TAG}"
+            echo ""
+            echo '```'
+            ls -lh
+            echo '```'
+            echo "**SHA256**"
+            echo '```'
+            cat ./*.sha256
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: u60pro-mwrt-build-${{ github.run_number }}
+          path: upstream/release/*
+          if-no-files-found: error
+          retention-days: 60
+          # installer 已是压缩包，避免二次压缩耗时
+          compression-level: 0
+
+      - name: Resolve release tag
+        id: release_meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          BUILT_SHORT: ${{ steps.upstream_info.outputs.short }}
+        run: |
+          set -euo pipefail
+          tag=""
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            # 定时构建：tag 名 mwrt-<上游提交短哈希>，同时作为"已构建"的记录
+            tag="mwrt-${BUILT_SHORT}"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+          elif [ -n "$INPUT_RELEASE_TAG" ]; then
+            tag="$INPUT_RELEASE_TAG"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${tag:-<none>}"
+
+      - name: Publish GitHub Release
+        if: steps.release_meta.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ steps.release_meta.outputs.tag }}
+          UPSTREAM_SHA: ${{ steps.upstream_info.outputs.sha }}
+          UPSTREAM_SUBJECT: ${{ steps.upstream_info.outputs.subject }}
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          echo "Publishing release: $TAG_NAME (Mwrt upstream $UPSTREAM_SHA)"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release/* --clobber
+          else
+            NOTES_FILE="$(mktemp)"
+            {
+              echo "U60 Pro Mwrt 7.3.9（主线 Linux 7.3.9 + OpenWrt ${OPENWRT_TAG}）构建产物。"
+              echo
+              echo "- 上游提交: https://github.com/Jack-bin183/Mwrt-Mu5250/commit/${UPSTREAM_SHA}"
+              echo "- 提交说明: ${UPSTREAM_SUBJECT}"
+              echo "- OpenWrt 基础版本: ${OPENWRT_TAG}"
+              echo
+              echo "产物由 GitHub Actions 从上游源码自动编译；安装包内包含编译时注入的 WCN7850 固件与校准文件。"
+              echo "刷入前请阅读上游 README（存在刷 boot 分区/变砖风险，需自行评估）。"
+            } > "$NOTES_FILE"
+            gh release create "$TAG_NAME" release/* \
+              --title "U60 Pro Mwrt 7.3.9 (${TAG_NAME})" \
+              --notes-file "$NOTES_FILE"
+          fi
